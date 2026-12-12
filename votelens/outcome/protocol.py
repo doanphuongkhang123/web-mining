@@ -44,6 +44,7 @@ class Sample:
     text: str
     vote_features: np.ndarray
     graph_features: np.ndarray
+    prestige_vote_features: np.ndarray
 
 
 def split_for_year(year):

@@ -2,20 +2,17 @@
 
 ## Objective
 
-Predict the final Wikipedia Requests for Adminship result from only the early
-part of an election.
+Predict the final Wikipedia Requests for Adminship (RfA) outcome from only the
+early part of an election, combining **opinion mining** (early vote comments)
+and **signed-network link analysis / graph neural networks** (historical
+voting relationships across 11,128 Wikipedia users).
 
-The main question is:
+The core research questions are:
 
-> How early can the final RfA outcome be predicted?
-
-The comparison includes:
-
-1. Vote-statistics baseline
-2. Text-only model
-3. Graph/history model
-4. Combined text + graph model
-5. RoBERTa text-only model
+1. **How early can the final RfA outcome be predicted?**
+2. **Does historical signed-network structure (Link Analysis and 2-hop Signed R-GCN) improve prediction beyond early vote ratios?**
+3. **Does combining text, early votes, and signed-network representations via calibrated late fusion significantly outperform single-modality baselines?**
+4. **What early disagreement patterns distinguish approved vs. rejected elections, and where do text and graph models help most?**
 
 The target is the final election outcome:
 
@@ -24,292 +21,289 @@ The target is the final election outcome:
 -1 = Rejected
 ```
 
+---
+
 ## Evaluation Protocol
 
 ### Unit of analysis
 
 One sample is one election, identified by `model_election_id`. Votes inside an
-election are sorted by `vote_order` or `timestamp`.
+election are sorted chronologically by `(timestamp, textid)`. Wikipedia
+usernames (`voter`, `candidate`) are normalized case-insensitively with
+underscores mapped to spaces, unifying 140 capitalization variants into single
+community nodes (11,128 unique users across 188,904 signed votes).
 
 ### Chronological split
 
-Random row or election splitting is not used.
+Random splitting is never used.
 
 ```text
-Train:      2004-2007
-Validation: 2008
-Test:       2009-2012
+Graph warm-up: 2003 (historical edges only, excluded from evaluation)
+Train:         2004-2007
+Validation:    2008
+Test:          2009-2012
 ```
+
+> **Note on split alignment with Task A:** Task A uses an election-grouped
+> 70% / 15% / 15% chronological split across all dated elections (2003–2013) to
+> maximize comment-level coverage, whereas Task B uses calendar-year boundaries
+> (2004–2007 / 2008 / 2009–2012) so that 2003 serves as a non-empty historical
+> graph warm-up and every split spans complete calendar years.
 
 Every vote and comment from one election remains in the same split. The primary
-metric is two-class macro-F1. Hyperparameters are selected on validation. The
-selected configuration is refit on train + validation and evaluated once on
-test.
+metric is two-class macro-F1. Hyperparameters are selected strictly on
+validation (2008), refitted on train + validation (2004–2008), and evaluated
+once on test (2009–2012).
 
-### Percentage windows
+### Observation windows
 
-The percentage protocol uses:
+1. **Percentage windows (retrospective benchmark, `N >= 10`):** `10%`, `25%`,
+   `50%`, `75%` where `k = max(1, floor(w * N))`. Cohort: Train 2,188 |
+   Validation 429 | Test 641 elections.
+2. **Fixed-vote windows (deployment-realistic, `N >= 20`):** `5 votes`,
+   `10 votes`, `20 votes`. Cohort: Train 1,673 | Validation 361 | Test 537
+   elections. Cutoff `k` is known at prediction time without knowing final
+   election length `N`.
 
-```text
-10%, 25%, 50%, 75%
-```
-
-For an election with `N` timestamped votes:
-
-```text
-k = max(1, floor(window_fraction * N))
-```
-
-Only the first `k` votes and comments are available to the model.
-
-Percentage windows use the common cohort where `N >= 10`:
-
-- Train: 2,188 elections
-- Validation: 429 elections
-- Test: 641 elections
-
-These windows are a retrospective benchmark because knowing `N` requires
-knowing the final election length.
-
-### Fixed-vote windows
-
-The realistic protocol uses:
-
-```text
-First 5 votes
-First 10 votes
-First 20 votes
-```
-
-Fixed windows use the common cohort where `N >= 20`:
-
-- Train: 1,673 elections
-- Validation: 361 elections
-- Test: 537 elections
-
-Fixed windows are deployment-realistic because the cutoff is known at
-prediction time.
+---
 
 ## Leakage Prevention
 
 - `outcome` is never an input feature.
-- A model at a given cutoff never receives later votes or comments.
-- The final election length is not an input feature.
-- Historical graph features use only events before the target election starts.
-- Text-only models do not receive `stance`, vote counts, voter IDs, candidate
-  IDs, outcome, or graph features.
-- Explicit stance labels are absent from `txt_clean`.
-- Only `text_status = ready` comments inside the allowed prefix are used.
-- TF-IDF, scalers, and other learned preprocessing steps are fitted on training
-  data only.
+- Models at a cutoff never observe later votes or comments.
+- **No final-length leakage:** Raw observed counts (`observed_votes`,
+  `support_votes`, `oppose_votes`, `neutral_votes`, `signed_votes`,
+  `unique_voters`) and cumulative `elapsed_hours` are excluded from
+  `vote_features`, retaining only scale-invariant ratios, voting rates, and
+  early-vs-late support-share trends.
+- **Strict temporal graph snapshots:**
+  - Historical degree/pair/reciprocal statistics use strictly `edge_timestamp < t_E`.
+  - Monthly Link Analysis snapshots (Signed PageRank & HITS) use strictly
+    `edge_timestamp < month_start(t_E) <= t_E`.
+  - Quarterly Signed GNN graphs `G_{<Q}` use strictly
+    `edge_timestamp < quarter_start(t_E) <= t_E`, with 100% inductive node
+    features standardized strictly on training quarters.
+- **Clean modality separation:**
+  - `pure_graph_only` and `signed_gnn_pure` receive **zero** current election
+    vote signs (`stance`).
+  - `text_only` and `roberta-base` receive **zero** vote signs, counts, user
+    IDs, or graph features. Standard leading stance headers are stripped in
+    `txt_clean` during preprocessing (~2.1% irregular variants remain).
+- TF-IDF, scalers, and late-fusion meta-learners are fitted without touching
+  the test split.
 
-For an election starting at time `t_E`, an allowed historical graph edge must
-satisfy:
-
-```text
-edge_timestamp < t_E
-```
+---
 
 ## Implemented Models
 
-### 1. Majority-class baseline
+1. **Majority-class baseline:** Predicts the training majority class.
+2. **Pure Graph — Link Analysis (`pure_graph_only`, 26 features, no current votes):**
+   Strictly historical network features including candidate in-edges (past
+   candidacies), **candidate out-edges as past voter** (unlocking 71.3% of
+   candidates who voted in prior RfAs), **reciprocal edges** (`candidate -> voter`),
+   monthly **Signed PageRank & HITS (Hub/Authority)** scaled to remain invariant
+   to network growth, and early-voter **co-voting Jaccard overlap**.
+3. **Pure Signed GNN (`signed_gnn_pure`, no current votes):** 2-layer inductive
+   **Temporal Signed R-GCN** separating 4 directed signed edge types
+   (`support_out`, `support_in`, `oppose_out`, `oppose_in`) + Attention Readout
+   over the candidate and early-voter 2-hop embeddings (zero current vote signs).
+4. **Vote statistics (`vote_statistics`, 12 scale-invariant features):** Signed
+   and overall support/oppose/neutral ratios, unique-voter share, vote rates
+   per hour, and first-half vs. second-half support-share trend.
+5. **Vote + Link Analysis (`vote_and_graph`, 44 features):** Combines the 12
+   vote features, 26 historical Link Analysis features, and 6 prestige-weighted
+   early-vote interactions (`pagerank_weighted_support_share`,
+   `hub_weighted_support_share`, `activity_weighted_support_share`,
+   `prestige_support_delta`, and voter historical alignment).
+6. **Signed GNN (`signed_gnn`):** Full 2-layer inductive **Temporal Signed
+   R-GCN** + vectorized **Attention Readout** over early signed votes
+   `(voter_embedding, candidate_embedding, edge_history, stance)` (3-seed
+   ensemble trained on Modal L4 GPUs).
+7. **TF-IDF text-only (`text_only`):** Word 1–2 gram TF-IDF (max 40,000
+   features) + balanced Logistic Regression.
+8. **RoBERTa-base text-only (`roberta-base`):** Overlapping 512-token chunks
+   with election-level logit averaging, trained across all 7 windows on Modal
+   L4 GPUs with validation and test probabilities saved.
+9. **TF-IDF + Vote/Graph (`text_and_graph`):** 5-fold out-of-fold **Late Fusion
+   Stacking** on calibrated log-odds of TF-IDF, Vote + Link Analysis, and Vote
+   statistics (eliminating early-fusion feature-scale collapse).
+10. **Multimodal Late Fusion (`multimodal_fusion`):** Calibrated L2-regularized
+    Logistic Regression meta-learner stacking standardized log-odds of
+    **RoBERTa-base (Text)** + **Signed GNN (2-hop Network)** + **Vote + Link
+    Analysis**, with regularization `C` selected strictly by 5-fold CV Log-Loss
+    inside Validation (2008).
 
-Predicts the majority training outcome for every test election.
-
-### 2. Vote-statistics baseline
-
-Uses only the observed prefix:
-
-- support count
-- oppose count
-- neutral count
-- signed-support ratio
-- unique-voter count
-- elapsed time
-- vote rate
-- early versus late support-share trend
-
-The baseline classifier is logistic regression.
-
-### 3. TF-IDF text-only
-
-Only comments inside the observation prefix are concatenated and represented
-with word bigram TF-IDF. The classifier is logistic regression.
-
-It receives no vote signs.
-
-### 4. Graph/history model
-
-Uses the vote-statistics features plus historical network features such as:
-
-- candidate historical support/oppose volume
-- candidate historical signed-support share
-- voter historical activity
-- voter historical support tendency
-- voter-candidate history
-- alignment between current votes and prior voter behavior
-
-No comment text is included.
-
-### 5. Text + graph
-
-Concatenates the TF-IDF text representation with the numerical graph features.
-
-### 6. RoBERTa-base text-only
-
-Uses cleaned prefix comments only. Long election text is split into overlapping
-chunks of at most 512 tokens. Chunk logits are averaged at the election level.
-Validation macro-F1 selects the number of epochs; the selected configuration is
-then refit on train + validation and evaluated once on test.
+---
 
 ## Final Results
 
-### Percentage windows
-
-All values are test macro-F1 percentages.
+### Percentage windows (Test Macro-F1 %)
 
 | Model | 10% | 25% | 50% | 75% |
 |---|---:|---:|---:|---:|
 | Majority class | 30.17 | 30.17 | 30.17 | 30.17 |
-| Vote statistics | 79.87 | 86.62 | **92.37** | **96.02** |
+| Pure Graph (Link Analysis, no early votes) | 69.62 | 67.42 | 66.56 | 70.88 |
+| Pure Signed GNN (2-hop R-GCN, no early votes) | 73.47 | 71.99 | 72.71 | 76.24 |
 | TF-IDF text-only | 77.47 | 85.40 | 88.42 | 90.75 |
-| RoBERTa-base text-only | 78.63 | 87.27 | 91.39 | 93.07 |
-| Graph/history | 80.95 | 87.54 | 91.89 | 95.85 |
-| Text + graph | **81.68** | **88.20** | 91.89 | 95.85 |
+| RoBERTa-base text-only | 80.01 | 87.47 | 91.56 | 93.40 |
+| Vote statistics (scale-invariant) | 79.86 | 86.79 | 92.22 | 96.01 |
+| Vote + Link Analysis (PageRank/HITS) | 81.73 | 88.22 | 92.07 | **96.34** |
+| Signed GNN (2-hop R-GCN + Attn) | 81.75 | 87.93 | 91.82 | 94.87 |
+| TF-IDF + Vote/Graph (Late Fusion) | 81.70 | **88.75** | 92.38 | 95.20 |
+| **Multimodal Fusion (RoBERTa + GNN + Vote/Link)** | **82.91** | 88.60 | **92.83** | 95.84 |
 
-### Fixed-vote windows
-
-All values are test macro-F1 percentages.
+### Fixed-vote windows (Test Macro-F1 %, deployment-realistic)
 
 | Model | 5 votes | 10 votes | 20 votes |
 |---|---:|---:|---:|
 | Majority class | 34.03 | 34.03 | 34.03 |
-| Vote statistics | 78.77 | **83.48** | 85.59 |
+| Pure Graph (Link Analysis, no early votes) | 59.03 | 59.01 | 58.20 |
+| Pure Signed GNN (2-hop R-GCN, no early votes) | 59.84 | 60.65 | 62.13 |
 | TF-IDF text-only | 76.13 | 79.65 | 84.73 |
-| RoBERTa-base text-only | 77.73 | 80.18 | 86.58 |
-| Graph/history | 77.87 | 83.16 | 86.95 |
-| Text + graph | **79.73** | 82.74 | **88.25** |
+| RoBERTa-base text-only | 78.95 | 81.74 | 86.57 |
+| Vote statistics (scale-invariant) | 78.77 | 83.29 | 85.76 |
+| Vote + Link Analysis (PageRank/HITS) | 79.69 | **83.32** | 87.12 |
+| Signed GNN (2-hop R-GCN + Attn) | 78.20 | 81.56 | 86.03 |
+| TF-IDF + Vote/Graph (Late Fusion) | **80.34** | 83.18 | 88.26 |
+| **Multimodal Fusion (RoBERTa + GNN + Vote/Link)** | 79.77 | **83.32** | **88.80** |
 
-Compare models within one protocol. Percentage and fixed-vote tables use
-different election cohorts.
+---
 
-## Brief Discussion
+## Statistical Significance (Paired Bootstrap & Exact McNemar Test)
 
-### Early signed votes are a strong signal
+Comparing **Multimodal Fusion** vs. **Vote statistics** (10,000 paired bootstrap
+resamples on test elections):
 
-Vote statistics reach 78.77 macro-F1 after only five votes and 96.02 at the 75%
-window. A simple support-count model is therefore difficult to beat.
+| Window | Multimodal F1 | Vote Stats F1 | $\Delta$ Macro-F1 | Bootstrap $p$ | Discordant (Wins / Losses) | McNemar $p$ |
+|---|---:|---:|---:|---:|---:|---:|
+| **10%** | **82.91%** | 79.86% | **+3.05** | **0.0152** | **41 / 21** | **0.0151** |
+| **25%** | **88.60%** | 86.79% | **+1.81** | **0.0276** | **20 / 8** | **0.0357** |
+| 50% | 92.83% | 92.22% | +0.62 | 0.4764 | 14 / 10 | 0.5413 |
+| 75% | 95.84% | 96.01% | -0.18 | 0.7200 | 8 / 9 | 1.0000 |
+| 5 votes | 79.77% | 78.77% | +1.00 | 0.4000 | 22 / 18 | 0.6358 |
+| 10 votes | 83.32% | 83.29% | +0.03 | 0.9628 | 12 / 12 | 1.0000 |
+| **20 votes** | **88.80%** | 85.76% | **+3.04** | **0.0004** | **22 / 6** | **0.0037** |
 
-### Text contains useful information
+Multimodal fusion yields **statistically significant gains** over the vote
+baseline at `10%` ($p = 0.015$), `25%` ($p = 0.028$), and `20 votes`
+($p = 0.0004$), and all three modalities receive substantial learned fusion
+weights across windows (see `results/taskB/fusion_weights.csv`).
 
-TF-IDF already performs well without vote signs. RoBERTa improves over TF-IDF
-in all seven windows, with gains between approximately 0.5 and 3.0 macro-F1
-points.
+---
 
-### Historical graph features help only modestly
+## Key Findings & Early Disagreement Analysis
 
-Graph/history features improve the earliest windows in some settings. However,
-historical voter behavior and current signed votes overlap strongly, so the
-incremental graph signal is limited.
+### 1. 2-Hop Signed GNN outperforms 1-hop Link Analysis on all 7/7 pure-graph benchmarks
+Without seeing a single current election vote sign, `signed_gnn_pure` beats
+1-hop `pure_graph_only` in every window (`73.47%` vs `69.62%` at 10%; `76.24%`
+vs `70.88%` at 75%; `62.13%` vs `58.20%` at 20 votes), confirming that 2-hop
+signed message passing extracts community structure beyond 1-hop degree and
+PageRank statistics.
 
-### Combined gains are window-dependent
+### 2. Early disagreement patterns sharply separate Approved vs. Rejected elections
+On the 2009–2012 test cohort (`N >= 20`, 537 elections):
+- **First opposition arrives dramatically earlier in rejected RfAs:** median
+  first oppose occurs at **vote #3** for Rejected elections vs. **vote #31**
+  for Approved elections.
+- **Approval probability collapses rapidly with early opposition:**
+  - 0 opposes in first 5 votes (`n=332`): **74.4%** approved
+  - 1 oppose in first 5 votes (`n=79`): **29.1%** approved
+  - 2 opposes in first 5 votes (`n=43`): **14.0%** approved
+  - 3+ opposes in first 5 votes (`n=83`): **1.2%** approved
 
-Text + graph performs best at 10%, 25%, 5 votes, and 20 votes. At 20 votes, its
-point estimate is about 1.3 macro-F1 points above the strongest single model.
-Several confidence intervals overlap, so this should not yet be claimed as a
-statistically significant improvement.
+### 3. Text & Graph shine most on Contested (mixed-vote) and hidden-risk Unanimous elections
+Stratifying fixed-vote test elections into **Contested** (both support and
+oppose present in the prefix) vs. **Unanimous** (one-sided early prefix):
 
-### Later observation windows are dominated by vote composition
+| Regime & Window | Vote Stats | RoBERTa | Vote + Link | Signed GNN | Multimodal Fusion |
+|---|---:|---:|---:|---:|---:|
+| **Contested — 5 votes** (`n=172`) | 53.46 | **71.44** | 61.46 | 53.06 | 64.50 |
+| **Contested — 20 votes** (`n=347`) | 79.94 | 80.49 | 82.90 | 78.40 | **84.68** |
+| **Unanimous — 5 votes** (`n=365`) | 66.88 | 68.09 | 69.03 | **71.71** | 70.11 |
+| **Unanimous — 10 votes** (`n=269`) | 60.56 | 60.20 | 61.18 | **67.20** | 63.88 |
 
-At 50% and 75%, vote statistics performs best. Adding text does not improve the
-late-window result. Future work should focus on harder early-window cases and
-paired statistical tests.
+- When the first 5 votes disagree (**Contested**), raw `vote_statistics` drops
+  to **53.46%**, whereas **Link Analysis** jumps **+8.0 pts** (`61.46%`),
+  **Multimodal Fusion** jumps **+11.0 pts** (`64.50%`), and **RoBERTa** reading
+  the early critique jumps **+18.0 pts** (`71.44%`).
+- When the first 5–10 votes are all one-sided (**Unanimous**, where 25.6% of
+  all-support 5-vote prefixes still end up Rejected), **Signed GNN** leads at
+  **71.71%** (5 votes, +4.8 pts) and **67.20%** (10 votes, +6.6 pts) by spotting
+  network-level warning signs invisible to vote counts.
 
-## Practical Conclusion
+### 4. Fusion Strategy Ablation: Why Calibrated Late Fusion beats Intermediate Embedding Concatenation
 
-Signed early voting is the strongest practical signal in this dataset. Text
-adds useful evidence, and RoBERTa improves text-only representation. Fusion
-provides small, window-dependent gains rather than a large universal
-improvement.
+To test whether joint representation-level fusion outperforms probability-level
+late fusion, we also trained an **Intermediate Embedding-Concat Fusion** model
+(`joint_roberta_gnn`, in `votelens/outcome/joint_fusion.py`): 3-fold out-of-fold
+768-dim RoBERTa CLS embeddings are projected to 64-dim, concatenated with the
+64-dim Signed R-GCN + Attention representation and their elementwise product
+`[e_text || e_gnn || (e_text * e_gnn)]` (with 20% modality dropout), and trained
+end-to-end across all 7 windows on Modal L4 GPUs.
 
-The next useful steps are:
+| Fusion Strategy | 10% | 25% | 50% | 75% | 5 votes | 10 votes | 20 votes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Intermediate Concat (`[h_RoBERTa \|\| h_SignedGNN]`) | 80.52 | 86.42 | 91.70 | 91.35 | 77.56 | 81.90 | 86.56 |
+| Late Fusion — `TF-IDF + Vote/Link` | 81.70 | 88.75 | 92.38 | 95.20 | **80.34** | 83.18 | 88.26 |
+| Late Fusion — `RoBERTa + Vote/Link` | 81.40 | **88.80** | **93.01** | **97.14** | 79.58 | **83.32** | 87.67 |
+| **Late Fusion — `RoBERTa + Signed GNN + Vote/Link` (3-way)** | **82.91** | 88.60 | 92.83 | 95.84 | 79.77 | **83.32** | **88.80** |
 
-1. Analyze election-level errors for 5 and 20 votes.
-2. Perform paired bootstrap or permutation tests.
-3. Add calibrated probability fusion and late fusion.
-4. Separate strict historical-graph-only features from current-prefix vote
-   counts.
-5. Report confidence intervals and class-specific errors alongside aggregate
-   macro-F1.
+**Key takeaway:** Calibrated Late Fusion outperforms Intermediate Embedding
+Concatenation across **all 7/7 observation windows** by +1.13 to +4.48
+Macro-F1 points (statistically significant at `25%` $p = 0.020$ and `75%`
+$p < 0.0001$). With only 1,673–2,188 training elections, projecting dense
+768-dim transformer representations alongside GNN embeddings into a joint MLP
+overfits rapidly (e.g., at `75%`, validation F1 reaches 95.32% while test F1
+drops to 91.35%), whereas Late Fusion optimizes each modality independently
+and stacks only three calibrated log-odds scalars.
 
-The baseline suite is CPU-efficient. GPU compute is needed for RoBERTa but is
-not required for TF-IDF, logistic regression, or handcrafted graph features.
+---
 
 ## Reproducible Commands
 
-Run all CPU baselines:
+Run CPU baselines (Link Analysis + Late Fusion):
 
 ```bash
-python -m votelens.task_b \
-  --data data/election_model.csv \
-  --output outputs/task_b \
-  --protocol all
+python -m votelens.task_b --data data/election_model.csv --output outputs/task_b --protocol all
 ```
 
-Prepare RoBERTa inputs without using a GPU:
+Run Inductive Temporal Signed R-GCN (local or parallel on Modal L4 GPUs):
 
 ```bash
-python -m votelens.task_b_roberta \
-  --data data/election_model.csv \
-  --output outputs/task_b_roberta \
-  --protocol all \
-  --prepare-only
+# Parallel on Modal GPU:
+modal run votelens/outcome/modal_runner.py --mode gnn
+
+# Or locally:
+python -m votelens.task_b_gnn --data data/election_model.csv --output outputs/task_b_gnn --protocol all
 ```
 
-Run all RoBERTa windows on GPU:
+Run RoBERTa-base with saved validation and test probabilities (parallel on Modal L4 GPUs):
 
 ```bash
-python -m votelens.task_b_roberta \
-  --data data/election_model.csv \
-  --output outputs/task_b_roberta \
-  --protocol all \
-  --model-name roberta-base \
-  --epochs 3 \
-  --batch-size 1 \
-  --gradient-accumulation 16 \
-  --max-length 512 \
-  --bootstrap 500 \
-  --seed 7
+modal run votelens/outcome/modal_runner.py --mode roberta
 ```
 
-Completed RoBERTa windows are resumed automatically. Use `--overwrite` only
-when a completed window should be retrained.
+Run Multimodal Late Fusion, Paired Bootstrap & McNemar tests, Borderline Analysis, and generate all figures in `results/taskB/`:
 
-## Implementation Layout
+```bash
+python -m votelens.outcome.evaluate_all
+```
+
+---
+
+## Implementation Layout & Result Artifacts
 
 ```text
-votelens/task_b.py                       baseline CLI
-votelens/task_b_roberta.py               RoBERTa CLI
-votelens/outcome/protocol.py             splits and observation windows
-votelens/outcome/features.py             election prefixes and features
-votelens/outcome/models.py               CPU baselines and metrics
-votelens/outcome/transformer.py          RoBERTa fine-tuning
-votelens/outcome/pipeline.py             baseline orchestration
-votelens/outcome/report.py               baseline HTML report
+votelens/task_b.py                       CPU baselines & Link Analysis CLI
+votelens/task_b_gnn.py                   Inductive Signed R-GCN CLI
+votelens/task_b_roberta.py               RoBERTa fine-tuning CLI
+votelens/outcome/protocol.py             chronological splits and observation windows
+votelens/outcome/graph.py                temporal Signed PageRank, HITS, & co-voting
+votelens/outcome/features.py             scale-invariant vote & historical graph features
+votelens/outcome/models.py               classical baselines + OOF Late Fusion stacking
+votelens/outcome/gnn.py                  2-layer Temporal Signed R-GCN + Attention Readout
+votelens/outcome/transformer.py          RoBERTa chunked fine-tuning with probability export
+votelens/outcome/modal_runner.py         parallel Modal L4 GPU runner for GNN & RoBERTa
+votelens/outcome/evaluate_all.py         Multimodal Fusion, significance tests, & plots
+results/taskB/                           tracked CSV summaries & publication figures
 ```
-
-## Result Artifacts
-
-```text
-outputs/task_b/results.csv
-outputs/task_b/test_predictions.csv
-outputs/task_b/report.html
-outputs/task_b/metadata.json
-outputs/task_b_roberta/roberta_results.csv
-outputs/task_b_roberta/roberta_test_predictions.csv
-outputs/task_b_roberta/roberta_metadata.json
-outputs/task_b_final/all_model_results.csv
-```
-
-The final merged table contains 42 model-window rows: six models evaluated at
-seven observation windows.

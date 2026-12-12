@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 import pandas as pd
 
 from .features import (
-    GRAPH_FEATURE_NAMES,
+    PRESTIGE_VOTE_FEATURE_NAMES,
+    PURE_GRAPH_FEATURE_NAMES,
     VOTE_FEATURE_NAMES,
     build_elections,
     build_samples,
@@ -56,9 +57,10 @@ def run_task_b(
     samples = build_samples(elections, windows)
     result_frames = []
     prediction_frames = []
+    val_prediction_frames = []
     for index, window in enumerate(windows):
         window_samples = [sample for sample in samples if sample.window == window.label]
-        results, predictions = run_protocol(
+        results, predictions, val_predictions = run_protocol(
             window_samples,
             window.label,
             c_values,
@@ -69,8 +71,10 @@ def run_task_b(
         results["protocol"] = window.kind
         result_frames.append(results)
         prediction_frames.append(predictions)
+        val_prediction_frames.append(val_predictions)
     results = pd.concat(result_frames, ignore_index=True)
     predictions = pd.concat(prediction_frames, ignore_index=True)
+    val_predictions = pd.concat(val_prediction_frames, ignore_index=True)
 
     metadata = {
         "source": str(data_path.resolve()),
@@ -89,7 +93,8 @@ def run_task_b(
         "bootstrap_iterations": bootstrap_iterations,
         "smoke_limit": smoke_limit,
         "vote_features": list(VOTE_FEATURE_NAMES),
-        "graph_features": list(GRAPH_FEATURE_NAMES),
+        "pure_graph_features": list(PURE_GRAPH_FEATURE_NAMES),
+        "prestige_vote_features": list(PRESTIGE_VOTE_FEATURE_NAMES),
     }
 
     output.mkdir(parents=True, exist_ok=True)
@@ -97,6 +102,7 @@ def run_task_b(
         stage = Path(temp)
         results.to_csv(stage / "results.csv", index=False)
         predictions.to_csv(stage / "test_predictions.csv", index=False)
+        val_predictions.to_csv(stage / "val_predictions.csv", index=False)
         (stage / "metadata.json").write_text(
             json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
         )

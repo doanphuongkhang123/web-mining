@@ -6,9 +6,10 @@ import json
 def write_report(output, results, metadata):
     model_order = [
         "majority_class",
+        "pure_graph_only",
         "vote_statistics",
         "text_only",
-        "graph_only",
+        "vote_and_graph",
         "text_and_graph",
     ]
     window_order = {

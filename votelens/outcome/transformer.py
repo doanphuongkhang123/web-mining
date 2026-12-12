@@ -161,7 +161,11 @@ def predict_epoch(model, loader, device, num_samples):
             actual[sample_indexes] = labels
     if np.any(chunk_counts == 0):
         raise ValueError("At least one election produced no token chunks")
-    return actual, logit_sums.argmax(axis=1)
+    mean_logits = logit_sums / chunk_counts[:, None]
+    shifted = mean_logits - mean_logits.max(axis=1, keepdims=True)
+    exp_logits = np.exp(shifted)
+    probs = exp_logits[:, 1] / exp_logits.sum(axis=1)
+    return actual, mean_logits.argmax(axis=1), probs
 
 
 def build_loaders(tokenizer, train, validation, batch_size, max_length):
@@ -288,6 +292,7 @@ def fit_model(
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     best_f1 = -np.inf
     best_epoch = 0
+    best_val_probs = None
     validation_scores = []
     requested_epochs = num_training_epochs or epochs
     for epoch in range(1, requested_epochs + 1):
@@ -306,7 +311,7 @@ def fit_model(
             "samples": len(train),
         }
         if select_epoch:
-            actual, predicted = predict_epoch(
+            actual, predicted, val_probs = predict_epoch(
                 model, validation_loader, device, len(validation)
             )
             score = float(
@@ -317,10 +322,11 @@ def fit_model(
             if score > best_f1:
                 best_f1 = score
                 best_epoch = epoch
+                best_val_probs = val_probs
         print(json.dumps(epoch_status), flush=True)
     if not select_epoch:
         best_epoch = requested_epochs
-    return model, tokenizer, best_f1, best_epoch, validation_scores
+    return model, tokenizer, best_f1, best_epoch, validation_scores, best_val_probs
 
 
 def run_window(
@@ -350,7 +356,7 @@ def run_window(
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    _, _, validation_f1, best_epoch, _ = fit_model(
+    _, _, validation_f1, best_epoch, _, val_probs = fit_model(
         model_name,
         train,
         validation,
@@ -368,7 +374,7 @@ def run_window(
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
-    final_model, tokenizer, _, _, _ = fit_model(
+    final_model, tokenizer, _, _, _, _ = fit_model(
         model_name,
         train + validation,
         test,
@@ -386,7 +392,7 @@ def run_window(
     _, test_loader = build_loaders(
         tokenizer, test, test, batch_size, max_length
     )
-    _, predicted = predict_epoch(final_model, test_loader, device, len(test))
+    _, predicted, test_probs = predict_epoch(final_model, test_loader, device, len(test))
     row = metric_row(
         window.label,
         test,
@@ -417,15 +423,32 @@ def run_window(
                 "observed_votes": sample.observed_votes,
                 "outcome": sample.outcome,
                 "prediction": 1 if prediction == 1 else -1,
+                "prob_approved": float(prob),
             }
-            for sample, prediction in zip(test, predicted)
+            for sample, prediction, prob in zip(test, predicted, test_probs)
+        ]
+    )
+    val_predictions = pd.DataFrame(
+        [
+            {
+                "window": sample.window,
+                "model": model_name.replace("/", "_"),
+                "election_id": sample.election_id,
+                "start": sample.start,
+                "total_votes": sample.total_votes,
+                "observed_votes": sample.observed_votes,
+                "outcome": sample.outcome,
+                "prediction": 1 if prob >= 0.5 else -1,
+                "prob_approved": float(prob),
+            }
+            for sample, prob in zip(validation, val_probs)
         ]
     )
     if save_checkpoints:
         checkpoint = output / "checkpoints" / window.label.replace("%", "pct").replace(" ", "_")
         final_model.save_pretrained(checkpoint)
         tokenizer.save_pretrained(checkpoint)
-    return row, predictions
+    return row, predictions, val_predictions
 
 
 def prepare_roberta(
@@ -511,6 +534,7 @@ def run_roberta(
 
     result_path = output / "roberta_results.csv"
     prediction_path = output / "roberta_test_predictions.csv"
+    val_prediction_path = output / "roberta_val_predictions.csv"
     existing_results = (
         pd.read_csv(result_path)
         if not overwrite and result_path.exists()
@@ -521,6 +545,11 @@ def run_roberta(
         if not overwrite and prediction_path.exists()
         else pd.DataFrame()
     )
+    existing_val_predictions = (
+        pd.read_csv(val_prediction_path)
+        if not overwrite and val_prediction_path.exists()
+        else pd.DataFrame()
+    )
     completed = (
         set(existing_results.window)
         if not existing_results.empty and "window" in existing_results
@@ -528,6 +557,7 @@ def run_roberta(
     )
     result_rows = []
     prediction_frames = []
+    val_prediction_frames = []
     for index, window in enumerate(configured_windows):
         if window.label in completed:
             print(f"Skipping completed window: {window.label}", flush=True)
@@ -536,7 +566,7 @@ def run_roberta(
         window_samples = [
             sample for sample in samples if sample.window == window.label
         ]
-        row, predictions = run_window(
+        row, predictions, val_predictions = run_window(
             window,
             window_samples,
             model_name,
@@ -553,6 +583,7 @@ def run_roberta(
         )
         result_rows.append(row)
         prediction_frames.append(predictions)
+        val_prediction_frames.append(val_predictions)
         incremental_results = (
             pd.concat(
                 [existing_results, pd.DataFrame(result_rows)], ignore_index=True
@@ -567,8 +598,16 @@ def run_roberta(
             if not existing_predictions.empty
             else pd.concat(prediction_frames, ignore_index=True)
         )
+        incremental_val_predictions = (
+            pd.concat(
+                [existing_val_predictions, *val_prediction_frames], ignore_index=True
+            )
+            if not existing_val_predictions.empty
+            else pd.concat(val_prediction_frames, ignore_index=True)
+        )
         incremental_results.to_csv(result_path, index=False)
         incremental_predictions.to_csv(prediction_path, index=False)
+        incremental_val_predictions.to_csv(val_prediction_path, index=False)
 
     results = (
         pd.concat([existing_results, pd.DataFrame(result_rows)], ignore_index=True)
@@ -580,6 +619,13 @@ def run_roberta(
         if not existing_predictions.empty
         else pd.concat(prediction_frames, ignore_index=True)
         if prediction_frames
+        else pd.DataFrame()
+    )
+    val_predictions = (
+        pd.concat([existing_val_predictions, *val_prediction_frames], ignore_index=True)
+        if not existing_val_predictions.empty
+        else pd.concat(val_prediction_frames, ignore_index=True)
+        if val_prediction_frames
         else pd.DataFrame()
     )
     metadata = {
@@ -600,6 +646,7 @@ def run_roberta(
         "smoke_limit": smoke_limit,
         "overwrite": overwrite,
         "text_only": True,
+        "saves_probabilities": True,
         "split": {
             "train": "2004-2007",
             "validation": "2008",
@@ -608,6 +655,8 @@ def run_roberta(
     }
     results.to_csv(result_path, index=False)
     predictions.to_csv(prediction_path, index=False)
+    if not val_predictions.empty:
+        val_predictions.to_csv(val_prediction_path, index=False)
     (output / "roberta_metadata.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
     )

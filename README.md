@@ -166,25 +166,48 @@ missing value.
 - Source-file SHA-256 checksums.
 - The election-ID construction rules.
 
-## Current Scope
+## Completed Experiments
 
-The repository currently contains prepared data for modeling. The remaining work
-is to:
+### Task A: Vote-level stance mining
 
-1. Train the stance model.
-2. Create early-window text features.
-3. Create time-aware graph features.
-4. Train and compare text-only, graph-only, and combined models.
-5. Report macro-F1 and performance across observation windows.
-
-## Task A: stance mining
-
-The vote-level stance experiment uses the prepared `data/stance_model.csv` and predicts oppose,
-neutral, or support from cleaned comment text. Run the classical baselines with:
+The vote-level stance experiment uses `data/stance_model.csv` and predicts `oppose`, `neutral`, or
+`support` from cleaned comment text (`txt_clean`) under a chronological election-grouped split.
+RoBERTa-base achieves **0.833 three-class Macro-F1** (0.924 accuracy), improving by +0.093 Macro-F1
+over TF-IDF + Linear SVM (0.740).
 
 ```sh
 python -m votelens.stance
 ```
 
-See [`docs/task_A_experiment.md`](docs/task_A_experiment.md) for the split rationale, output files,
-and the CUDA GPU-machine command for the RoBERTa experiment.
+See [`docs/task_A_experiment.md`](docs/task_A_experiment.md) and
+[`results/taskA/README.md`](results/taskA/README.md) for full metrics, confusion matrices, and GPU
+reproduction commands.
+
+### Task B: Early election-outcome prediction
+
+The election-level early prediction experiment uses `data/election_model.csv` (2004–2007 train,
+2008 validation, 2009–2012 test; 2003 graph warm-up) across both deployment-realistic fixed-vote
+windows (`5`, `10`, `20 votes`) and retrospective percentage windows (`10%`, `25%`, `50%`, `75%`).
+It compares scale-invariant vote baselines, temporal signed-network Link Analysis (monthly Signed
+PageRank & HITS, candidate-as-voter history, reciprocal edges), a 2-layer inductive **Temporal
+Signed R-GCN + Attention Readout**, **RoBERTa-base**, and calibrated **Multimodal Late Fusion**.
+
+Highlights:
+- **Multimodal Late Fusion (RoBERTa + Signed GNN + Vote/Link)** achieves **88.80%** Macro-F1 at
+  `20 votes` (+3.04 over Vote statistics, $p = 0.0004$), **82.91%** at `10%` (+3.05, $p = 0.015$),
+  and **88.60%** at `25%` (+1.81, $p = 0.028$).
+- Without seeing any current vote signs, **Pure Signed GNN (2-hop R-GCN)** beats 1-hop Link
+  Analysis across all 7/7 observation windows (up to **76.24%** Macro-F1).
+- On **contested 5-vote elections** (mixed early votes), Vote statistics drops to **53.46%**,
+  while **RoBERTa** reaches **71.44%** (+18.0 pts) and **Multimodal Fusion** reaches **64.50%**
+  (+11.0 pts).
+
+```sh
+python -m votelens.task_b
+modal run votelens/outcome/modal_runner.py --mode gnn
+modal run votelens/outcome/modal_runner.py --mode roberta
+python -m votelens.outcome.evaluate_all
+```
+
+See [`docs/task_B.md`](docs/task_B.md) and [`results/taskB/README.md`](results/taskB/README.md) for
+complete tables, statistical significance tests, borderline analysis, and figures.
