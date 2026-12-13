@@ -5,8 +5,17 @@ Adminship (RfA). Its goals are to study support, opposition, and neutrality in
 comments, analyze signed voting relationships, and predict election outcomes
 from information available early in each election.
 
+## Repository Overview
+
+- [`data/`](data/) contains the raw SNAP records and the prepared modeling files.
+- [`votelens/`](votelens/) contains data preparation and both experiments. The early
+  outcome models and evaluation code live in [`votelens/outcome/`](votelens/outcome/).
+- [`docs/`](docs/) explains the data preparation and experiment setup.
+- [`results/`](results/) contains metrics and figures for both tasks.
+
 ## Data in the Repository
 
+The source is [Stanford SNAP’s wiki-RfA dataset](https://snap.stanford.edu/data/wiki-RfA.html).
 The repository provides three files for downstream tasks:
 
 | File | Purpose |
@@ -85,20 +94,17 @@ To predict the election outcome:
 4. Build features from text, signed votes, or both.
 5. Use `outcome` as the target.
 
-Compare at least:
-
-- Text-only model.
-- Graph/vote-only model.
-- Combined model.
-- Majority-class baseline.
-- Early signed-support-ratio baseline.
+The experiments compare text-only, vote-only, historical graph, and combined
+models against a majority-class baseline. The vote-only model summarizes the
+early tally using features such as signed support share, vote pace, and changes
+in support.
 
 ## Chronological Train/Validation/Test Split
 
 Do not use a random split. A realistic forecasting system can only use past
 elections to predict future elections.
 
-Recommended split:
+Task B uses the following split:
 
 ```text
 Train:      2004-2007
@@ -106,19 +112,21 @@ Validation: 2008
 Test:       2009-2012
 ```
 
-All votes and comments from the same election must remain in the same split.
+Both tasks keep all votes and comments from the same election together. Task A
+splits dated elections in chronological order, roughly 70/15/15 by election.
 The primary metric for election-outcome prediction is two-class macro-F1.
 
 ## Leakage Prevention
 
 - Never use `outcome` as an input feature.
-- Remove explicit `Support`, `Oppose`, and `Neutral` labels from model text.
+- Task A removes leading `Support`, `Oppose`, and `Neutral` labels before
+  classifying comments.
 - Do not use votes occurring after a prediction point.
 - Do not use the final election length to construct an early-window feature.
-- Build graph features only from elections that occurred before the target
-  election.
-- Fit TF-IDF, scalers, and other learned preprocessing steps only on the
-  training split.
+- Build graph features from voting history available before the target
+  election starts.
+- Fit TF-IDF and scalers on training data during model selection. The final
+  refit can also use validation data.
 
 ## Election IDs
 
@@ -168,10 +176,16 @@ missing value.
 
 ## Completed Experiments
 
+Run the CPU commands from the repository root with Python 3.12 and dependencies
+installed via `python -m pip install -r requirements.txt`.
+
 ### Task A: Vote-level stance mining
 
 The vote-level stance experiment uses `data/stance_model.csv` and predicts `oppose`, `neutral`, or
 `support` from cleaned comment text (`txt_clean`) under a chronological election-grouped split.
+The TF-IDF baselines use words and two-word phrases. Fine-tuned RoBERTa-base
+uses the surrounding text to interpret those phrases.
+
 RoBERTa-base achieves **0.833 three-class Macro-F1** (0.924 accuracy), improving by +0.093 Macro-F1
 over TF-IDF + Linear SVM (0.740).
 
@@ -192,7 +206,14 @@ It compares scale-invariant vote baselines, temporal signed-network Link Analysi
 PageRank & HITS, candidate-as-voter history, reciprocal edges), a 2-layer inductive **Temporal
 Signed R-GCN + Attention Readout**, **RoBERTa-base**, and calibrated **Multimodal Late Fusion**.
 
+Link Analysis summarizes past voting relationships. The R-GCN also learns from
+neighbors up to two hops away and uses attention to summarize the early voters.
+Late fusion learns how to combine the text, graph, and vote/link predictions on
+the validation set. Each fixed-vote cutoff uses the same test elections, all of
+which reached at least 20 timestamped votes.
+
 Highlights:
+
 - **Multimodal Late Fusion (RoBERTa + Signed GNN + Vote/Link)** achieves **88.80%** Macro-F1 at
   `20 votes` (+3.04 over Vote statistics, $p = 0.0004$), **82.91%** at `10%` (+3.05, $p = 0.015$),
   and **88.60%** at `25%` (+1.81, $p = 0.028$).
@@ -201,6 +222,9 @@ Highlights:
 - On **contested 5-vote elections** (mixed early votes), Vote statistics drops to **53.46%**,
   while **RoBERTa** reaches **71.44%** (+18.0 pts) and **Multimodal Fusion** reaches **64.50%**
   (+11.0 pts).
+
+Run the CPU models first, then use an authenticated Modal CLI for the GNN and
+RoBERTa runs. The final command combines their saved predictions.
 
 ```sh
 python -m votelens.task_b
